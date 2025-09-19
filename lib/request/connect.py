@@ -147,6 +147,134 @@ from thirdparty.six.moves import http_client as _http_client
 from thirdparty.six.moves import urllib as _urllib
 from thirdparty.socks.socks import ProxyError
 
+def _switchTorIdentity():
+    """
+    Switch Tor identity by sending NEWNYM signal to control port
+    Reads Tor configuration from .env file
+    """
+    if not IS_WIN:
+        warnMsg = "Tor identity switching is only supported on Windows systems in this implementation"
+        logger.warning(warnMsg)
+        return False
+    
+    try:
+        import socket
+        import time
+        import os
+        from pathlib import Path
+        
+        # Load .env file for Tor configuration
+        env_file = None
+        possible_env_paths = [
+            '.env',
+            os.path.join(os.getcwd(), '.env'),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'),
+            os.path.join(os.path.expanduser('~'), '.env')
+        ]
+        
+        for env_path in possible_env_paths:
+            if os.path.exists(env_path):
+                env_file = env_path
+                break
+        
+        if not env_file:
+            errMsg = "No .env file found. Please create a .env file with TOR_CONTROL_PORT and TOR_CONTROL_PASSWORD settings"
+            logger.error(errMsg)
+            return False
+        
+        # Parse .env file
+        tor_control_port = None
+        tor_control_password = None
+        
+        with open(env_file, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#'):
+                    if '=' in line:
+                        key, value = line.split('=', 1)
+                        key = key.strip()
+                        value = value.strip().strip('"\'')  # Remove quotes
+                        
+                        if key == 'TOR_CONTROL_PORT':
+                            try:
+                                tor_control_port = int(value)
+                            except ValueError:
+                                pass
+                        elif key == 'TOR_CONTROL_PASSWORD':
+                            tor_control_password = value
+        
+        # Validate required settings
+        if tor_control_port is None:
+            errMsg = "TOR_CONTROL_PORT not found in .env file. Please add: TOR_CONTROL_PORT=9051"
+            logger.error(errMsg)
+            return False
+        
+        if tor_control_password is None:
+            warnMsg = "TOR_CONTROL_PASSWORD not found in .env file. Attempting authentication without password"
+            logger.warning(warnMsg)
+            tor_control_password = ""
+        
+        infoMsg = "attempting to switch Tor identity via control port %d" % tor_control_port
+        logger.info(infoMsg)
+        
+        # Connect to Tor control port and send NEWNYM signal
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(10)  # 10 second timeout
+            sock.connect(('127.0.0.1', tor_control_port))
+            
+            # Send authentication
+            if tor_control_password:
+                auth_cmd = 'AUTHENTICATE "%s"\r\n' % tor_control_password
+            else:
+                auth_cmd = 'AUTHENTICATE\r\n'
+            
+            sock.send(auth_cmd.encode())
+            response = sock.recv(1024).decode()
+            
+            if '250 OK' not in response:
+                errMsg = "Tor authentication failed: %s" % response.strip()
+                logger.error(errMsg)
+                sock.close()
+                return False
+            
+            # Send NEWNYM signal to switch identity
+            sock.send(b'SIGNAL NEWNYM\r\n')
+            response = sock.recv(1024).decode()
+            
+            if '250 OK' not in response:
+                errMsg = "Tor NEWNYM signal failed: %s" % response.strip()
+                logger.error(errMsg)
+                sock.close()
+                return False
+            
+            # Send QUIT command
+            sock.send(b'QUIT\r\n')
+            sock.recv(1024)  # Read final response
+            sock.close()
+            
+            # Wait for new circuit to be established
+            time.sleep(3)
+            
+            infoMsg = "Tor identity switched successfully via NEWNYM signal"
+            logger.info(infoMsg)
+            return True
+            
+        except socket.timeout:
+            errMsg = "timeout connecting to Tor control port %d" % tor_control_port
+            logger.error(errMsg)
+            return False
+        except socket.error as e:
+            errMsg = "failed to connect to Tor control port %d: %s" % (tor_control_port, str(e))
+            logger.error(errMsg)
+            return False
+        
+    except Exception as ex:
+        errMsg = "failed to switch Tor identity ('%s')" % getSafeExString(ex)
+        logger.error(errMsg)
+        return False
+
+
 class Connect(object):
     """
     This class defines methods used to perform HTTP requests
@@ -838,6 +966,25 @@ class Connect(object):
                     else:
                         debugMsg = "page not found (%d)" % code
                         singleTimeLogMessage(debugMsg, logging.DEBUG)
+                elif ex.code == _http_client.FORBIDDEN:
+                    if (conf.tor and IS_WIN and not kwargs.get('tor_identity_switched', False) and not checking and not crawling):
+                        warnMsg = "received 404 error while using Tor connection. "
+                        warnMsg += "Attempting to switch Tor identity and retry request"
+                        logger.warning(warnMsg)
+                    if _switchTorIdentity():
+                        infoMsg = "Tor identity switched. Retrying the failed request"
+                        logger.info(infoMsg)
+                        kwargs['tor_identity_switched'] = True
+                        time.sleep(2)  # wait for Tor to switch identity
+                        # Retry the request with the same parameters
+                        try:
+                            return Connect.getPage(**kwargs)
+                        except Exception as retry_ex:
+                            warnMsg = "retried request failed ('%s')" % getSafeExString(retry_ex)
+                            logger.warning(warnMsg)
+                    else:
+                        errMsg = "failed to switch Tor identity"
+                        logger.error(errMsg)
                 elif ex.code == _http_client.GATEWAY_TIMEOUT:
                     if ignoreTimeout:
                         return None if not conf.ignoreTimeouts else "", None, None
