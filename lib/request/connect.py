@@ -217,9 +217,21 @@ def _switchTorIdentity():
         infoMsg = "attempting to switch Tor identity via control port %d" % tor_control_port
         logger.info(infoMsg)
         
+        # Save original socket.socket to restore later
+        real_socket = socket.socket
         # Connect to Tor control port and send NEWNYM signal
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            import socket
+            def make_native_socket(*args, **kwargs):
+                s = object.__new__(socket.socket)
+                s.__init__(*args, **kwargs)
+                return s
+            #RealSocket = _socket.socket
+            
+            # Force standard socket, not socksified one
+            #socket.socket = __import__('socket')._socketobject if hasattr(socket, '_socketobject') else __import__('socket').socket
+            #print(socket.socket)
+            sock = make_native_socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(10)  # 10 second timeout
             sock.connect(('127.0.0.1', tor_control_port))
             
@@ -268,11 +280,14 @@ def _switchTorIdentity():
             errMsg = "failed to connect to Tor control port %d: %s" % (tor_control_port, str(e))
             logger.error(errMsg)
             return False
-        
+
     except Exception as ex:
         errMsg = "failed to switch Tor identity ('%s')" % getSafeExString(ex)
         logger.error(errMsg)
         return False
+    finally:
+        # Restore original socket.socket
+        socket.socket = real_socket
 
 
 class Connect(object):
